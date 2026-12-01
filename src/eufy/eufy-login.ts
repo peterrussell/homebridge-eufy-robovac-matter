@@ -10,12 +10,31 @@ import crypto from 'crypto';
 import fs from 'fs';
 
 import type { Logger } from '../robovac-api';
+import { LOGIN_RETRY_MAX_MS, LOGIN_RETRY_MIN_MS } from '../settings';
 import { EUFY_DOMAIN_CONFIGS, TUYA_APP } from './constants';
 import { TuyaCloud, type TuyaSession } from './tuya-cloud';
+
+/**
+ * Does this cloud error mean our session is dead (so logging in again can
+ * help)? Deliberately an allow-list: anything else - the robot being offline,
+ * a rate limit, a network hiccup - is NOT cured by a new login, and logging in
+ * needlessly burns the account's small daily login allowance.
+ */
+export function isSessionError(message: string): boolean {
+    if (/USER_SESSION_LIMIT|too many|FREQUENCY/i.test(message)) {
+        return false; // rate limited - a new login would only make it worse
+    }
+    return /SESSION_?(INVALID|LOSS|LOST|EXPIRED?|TIMEOUT)|SID_INVALID|NEED_LOGIN|NOT_LOGIN|Must call login/i.test(message);
+}
 
 export class EufyCloudSession {
     private readonly openudid = crypto.randomBytes(16).toString('hex');
     private tuya?: TuyaCloud;
+    private loginInFlight?: Promise<void>;
+    private loginFailures = 0;
+    private loginBlockedUntil = 0;
+    /** A session resumed from disk that a successful call has not yet proven good. */
+    private resumedUnverified = false;
 
     constructor(
         private readonly username: string,
@@ -25,38 +44,95 @@ export class EufyCloudSession {
         private readonly sessionFile?: string,
     ) {}
 
+    /**
+     * Log in (or resume a saved session). Concurrent callers share one attempt,
+     * and after a failed attempt further ones are refused for a growing while,
+     * so a broken login can never turn into a login storm.
+     */
     async login(): Promise<void> {
         if (this.tuya) {
             return;
         }
+        if (!this.loginInFlight) {
+            this.loginInFlight = this.doLogin().finally(() => {
+                this.loginInFlight = undefined;
+            });
+        }
+        return this.loginInFlight;
+    }
 
+    /**
+     * Run a Tuya cloud call, logging in first if needed. Only when the failure
+     * shows the session itself is dead (see `isSessionError`) does it log in
+     * again and retry once; every other error is passed straight on.
+     */
+    async call<T>(fn: (tuya: TuyaCloud) => Promise<T>): Promise<T> {
+        await this.login();
+        try {
+            const result = await fn(this.getTuya());
+            this.resumedUnverified = false; // the session just worked
+            return result;
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            // Re-login and retry once when the session itself looks dead. A session
+            // resumed from disk was never verified against the cloud and may have
+            // expired server-side while we were down, and the cloud does not always
+            // name that in a way `isSessionError` recognises — so the first failure
+            // on such a session also forces one re-login. This is bounded (the flag
+            // clears below and after any successful call), so it cannot storm.
+            if (!isSessionError(message) && !this.resumedUnverified) {
+                throw error;
+            }
+            this.resumedUnverified = false;
+            this.log.debug(`cloud session rejected (${message}); logging in again once`);
+            this.invalidate();
+            await this.login();
+            return await fn(this.getTuya());
+        }
+    }
+
+    private async doLogin(): Promise<void> {
         // 1. Resume a saved session if we have one — this performs NO network
         //    login, so restarts don't count against Tuya's daily login limit.
         const cached = this.loadSession();
         if (cached) {
             this.tuya = new TuyaCloud({ ...TUYA_APP, region: cached.region, session: cached });
+            this.resumedUnverified = true; // not yet proven good against the cloud
             this.log.info('Resumed saved Tuya cloud session (no login needed)');
             return;
         }
 
         // 2. No cached session — perform a full login and save it.
-        const session = await this.eufyLogin();
-        const uid = session?.user_id;
-        if (!uid) {
-            throw new Error('eufy login failed (no user_id returned)');
+        const wait = this.loginBlockedUntil - Date.now();
+        if (wait > 0) {
+            throw new Error(`eufy login postponed for another ${Math.ceil(wait / 60_000)} min after ${this.loginFailures} failed attempt(s)`);
         }
-
-        const tuya = new TuyaCloud({ ...TUYA_APP, region: 'EU' });
         try {
-            await tuya.loginEx(uid, 'EU');
-            this.log.info('Tuya cloud login successful (EU)');
-        } catch (euError) {
-            this.log.debug('Tuya cloud EU login failed, trying US:', euError);
-            await tuya.loginEx(uid, 'US');
-            this.log.info('Tuya cloud login successful (US)');
+            const session = await this.eufyLogin();
+            const uid = session?.user_id;
+            if (!uid) {
+                throw new Error('eufy login failed (no user_id returned)');
+            }
+
+            const tuya = new TuyaCloud({ ...TUYA_APP, region: 'EU' });
+            try {
+                await tuya.loginEx(uid, 'EU');
+                this.log.info('Tuya cloud login successful (EU)');
+            } catch (euError) {
+                this.log.debug('Tuya cloud EU login failed, trying US:', euError);
+                await tuya.loginEx(uid, 'US');
+                this.log.info('Tuya cloud login successful (US)');
+            }
+            this.tuya = tuya;
+            this.loginFailures = 0;
+            this.loginBlockedUntil = 0;
+            this.saveSession(tuya.exportSession());
+        } catch (error) {
+            this.loginFailures += 1;
+            const delay = Math.min(LOGIN_RETRY_MIN_MS * 2 ** (this.loginFailures - 1), LOGIN_RETRY_MAX_MS);
+            this.loginBlockedUntil = Date.now() + delay;
+            throw error;
         }
-        this.tuya = tuya;
-        this.saveSession(tuya.exportSession());
     }
 
     /** Drop the current session (e.g. after it's rejected) so the next login re-authenticates. */

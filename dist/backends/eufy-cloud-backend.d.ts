@@ -34,12 +34,6 @@ export declare class EufyCloudBackend implements VacuumBackend {
     private readonly listeners;
     private pollTimer?;
     constructor(config: EufyCloudConfig, log: Logger);
-    /**
-     * Run a Tuya cloud call, logging in if needed. On a stale-session failure it
-     * re-authenticates once and retries — but never on the daily login-limit
-     * error, which re-logging in would only make worse.
-     */
-    private callTuya;
     getServiceArea(): ServiceAreaDef | null;
     selectAreas(areaIds: number[]): Promise<void>;
     start(): Promise<void>;

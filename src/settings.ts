@@ -11,6 +11,9 @@ export const CACHING_DURATION_MS = 60_000;
 export const STATUS_POLL_INTERVAL_MS = 30_000;
 /** Cloud polling is gentler to stay well under the eufy/Tuya cloud API limits. */
 export const CLOUD_POLL_INTERVAL_MS = 60_000;
+/** After a failed eufy login, wait this long before the next attempt; doubles per failure up to the ceiling (ms). */
+export const LOGIN_RETRY_MIN_MS = 120_000;
+export const LOGIN_RETRY_MAX_MS = 3_600_000;
 /** Battery percentage at or below which the battery is reported as low. */
 export const LOW_BATTERY_THRESHOLD = 10;
 /** Battery percentage at or below which the charge level is reported as "warning". */

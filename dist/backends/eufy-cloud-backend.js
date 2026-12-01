@@ -70,29 +70,6 @@ class EufyCloudBackend {
         this.cleanModes = config.mop ? MOP_MODES : SUCTION_MODES;
         this.serviceArea = buildServiceArea(config);
     }
-    /**
-     * Run a Tuya cloud call, logging in if needed. On a stale-session failure it
-     * re-authenticates once and retries — but never on the daily login-limit
-     * error, which re-logging in would only make worse.
-     */
-    async callTuya(fn) {
-        if (!this.session.loggedIn) {
-            await this.session.login();
-        }
-        try {
-            return await fn(this.session.getTuya());
-        }
-        catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (/USER_SESSION_LIMIT|too many|FREQUENCY/i.test(message)) {
-                throw error; // rate limited — do not try to log in again
-            }
-            this.log.debug(`[${this.config.name}] cloud call failed, re-authenticating once: ${message}`);
-            this.session.invalidate();
-            await this.session.login();
-            return await fn(this.session.getTuya());
-        }
-    }
     getServiceArea() {
         return this.serviceArea;
     }
@@ -123,7 +100,7 @@ class EufyCloudBackend {
         }
     }
     async refresh() {
-        const dps = await this.callTuya((tuya) => tuya.getDeviceDps(this.config.deviceId));
+        const dps = await this.session.call((tuya) => tuya.getDeviceDps(this.config.deviceId));
         if (!dps) {
             throw new Error(`device ${this.config.deviceId} not found in the eufy cloud account`);
         }
@@ -227,7 +204,7 @@ class EufyCloudBackend {
         }
     }
     async send(dps) {
-        await this.callTuya((tuya) => tuya.sendCommand(this.config.deviceId, dps));
+        await this.session.call((tuya) => tuya.sendCommand(this.config.deviceId, dps));
     }
     async startCleaning() {
         if (this.serviceArea && this.selectedRoomIds.length > 0) {
