@@ -3,7 +3,7 @@
   "pluginType": "platform",
   "singular": true,
   "headerDisplay": "Exposes Eufy RoboVac robots as **native Matter Robotic Vacuum Cleaner** devices through Homebridge 2's Matter support. Requires Homebridge 2.0+ with Matter enabled on this (child) bridge, and a Matter controller (Apple Home needs iOS 18.4+).",
-  "footerDisplay": "Two control backends: **Local** (older/legacy models, needs deviceId + localKey) and **Cloud** (newer 'novel' models like the L60, needs your eufy email + password). See the README.",
+  "footerDisplay": "Two control backends: **Cloud** (newer 'novel' models like the L60: just your eufy email + password; the robot is found in your account and is also driven over your LAN when reachable, for instant status) and **Local** (older/legacy models, needs deviceId + localKey). See the README.",
   "schema": {
     "type": "object",
     "properties": {
@@ -34,15 +34,14 @@
               "oneOf": [
                 { "title": "Auto (local if localKey set, else cloud)", "enum": ["auto"] },
                 { "title": "Local (Tuya LAN) - older/legacy models", "enum": ["local"] },
-                { "title": "Cloud (eufy account) - novel models e.g. L60", "enum": ["cloud"] }
+                { "title": "Cloud (eufy account, plus LAN when reachable) - novel models e.g. L60", "enum": ["cloud"] }
               ],
-              "description": "How to control the robot. Novel models (L60 etc.) only work over Cloud."
+              "description": "How to control the robot. Novel models (L60 etc.) need Cloud; it logs in with your eufy account and then also talks to the robot directly over your LAN when it can."
             },
             "deviceId": {
               "title": "Device ID",
               "type": "string",
-              "required": true,
-              "description": "The robot's Tuya/eufy device ID (required for both backends)."
+              "description": "The robot's Tuya/eufy device ID. Cloud backend: optional - leave blank and the robot is found in your eufy account (only needed to pick one when the account has several robots; the choices are listed in the log). Local backend: required."
             },
             "localKey": {
               "title": "Local Key (local backend)",
@@ -50,13 +49,13 @@
               "description": "The robot's Tuya local key. Required for the Local backend."
             },
             "deviceIp": {
-              "title": "Device IP (local backend, optional)",
+              "title": "Device IP (optional)",
               "type": "string",
               "format": "ipv4",
-              "description": "Static IP of the robot. Optional, improves local performance."
+              "description": "Static IP of the robot. Optional: without it the robot is found on your network automatically. Set it if that discovery fails (e.g. the robot is on another subnet)."
             },
             "protocolVersion": {
-              "title": "Tuya protocol version (local backend)",
+              "title": "Tuya protocol version (LAN)",
               "type": "string",
               "default": "3.3",
               "oneOf": [
@@ -78,6 +77,12 @@
               "type": "string",
               "description": "Your eufy account password. Required for the Cloud backend.",
               "x-schema-form": { "type": "password" }
+            },
+            "localControl": {
+              "title": "Use the LAN when possible (cloud backend)",
+              "type": "boolean",
+              "default": true,
+              "description": "Also connect to the robot directly over your network. Commands and status then go over the LAN (status updates instantly instead of once a minute) and the cloud is only the fallback. The robot's local key is fetched from your eufy account automatically. Turn off to use the cloud only."
             },
             "mop": {
               "title": "Mop-capable model (cloud backend)",
@@ -123,6 +128,7 @@
         "devices[].protocolVersion",
         "devices[].email",
         "devices[].password",
+        "devices[].localControl",
         "devices[].mop",
         {
           "key": "devices[].rooms",

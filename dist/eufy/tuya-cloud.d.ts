@@ -25,6 +25,14 @@ export interface TuyaSession {
     endpoint: string;
     region: string;
 }
+/** The fields of a Tuya cloud device record that this plugin uses. */
+export interface TuyaDeviceRecord {
+    devId: string;
+    name?: string;
+    /** Key for the Tuya LAN protocol. Changes when the device is reset / re-paired. */
+    localKey?: string;
+    dps?: Record<string, unknown>;
+}
 export declare class TuyaCloud {
     private readonly key;
     private readonly secret;
@@ -48,8 +56,9 @@ export declare class TuyaCloud {
     }): Promise<any>;
     loginEx(uid: string, region: string): Promise<void>;
     private rsaNoPadEncrypt;
-    private findDevice;
-    /** Return the device's current dps map, or undefined if not found. */
-    getDeviceDps(deviceId: string): Promise<Record<string, unknown> | undefined>;
+    /** Return one device record (owned groups first, then shared), or undefined if not found. */
+    getDevice(deviceId: string): Promise<TuyaDeviceRecord | undefined>;
+    /** Return every device on the account: all owned groups, then shared devices. */
+    listDevices(): Promise<TuyaDeviceRecord[]>;
     sendCommand(deviceId: string, dps: Record<string, string | number | boolean>): Promise<void>;
 }

@@ -30,6 +30,15 @@ export interface TuyaSession {
     region: string;
 }
 
+/** The fields of a Tuya cloud device record that this plugin uses. */
+export interface TuyaDeviceRecord {
+    devId: string;
+    name?: string;
+    /** Key for the Tuya LAN protocol. Changes when the device is reset / re-paired. */
+    localKey?: string;
+    dps?: Record<string, unknown>;
+}
+
 const REGION_ENDPOINTS: Record<string, string> = {
     US: 'https://a1.tuyaus.com/api.json',
     AZ: 'https://a1.tuyaus.com/api.json',
@@ -238,24 +247,39 @@ export class TuyaCloud {
         return crypto.publicEncrypt({ key: keyObj, padding: crypto.constants.RSA_NO_PADDING }, padded).toString('hex');
     }
 
-    private async findDevice(deviceId: string): Promise<any | undefined> {
+    /** Return one device record (owned groups first, then shared), or undefined if not found. */
+    async getDevice(deviceId: string): Promise<TuyaDeviceRecord | undefined> {
         const groups = await this.request({ action: 'tuya.m.location.list' }) as Array<{ groupId: string }>;
         for (const group of groups) {
-            const devices = await this.request({ action: 'tuya.m.my.group.device.list', gid: group.groupId }) as any[];
+            const devices = await this.request({ action: 'tuya.m.my.group.device.list', gid: group.groupId }) as TuyaDeviceRecord[];
             const found = (devices || []).find((d) => d.devId === deviceId);
             if (found) {
                 return found;
             }
         }
         // Fallback to shared devices only if not found in any owned group.
-        const shared = await this.request({ action: 'tuya.m.my.shared.device.list' }) as any[];
+        const shared = await this.request({ action: 'tuya.m.my.shared.device.list' }) as TuyaDeviceRecord[];
         return (shared || []).find((d) => d.devId === deviceId);
     }
 
-    /** Return the device's current dps map, or undefined if not found. */
-    async getDeviceDps(deviceId: string): Promise<Record<string, unknown> | undefined> {
-        const device = await this.findDevice(deviceId);
-        return device?.dps;
+    /** Return every device on the account: all owned groups, then shared devices. */
+    async listDevices(): Promise<TuyaDeviceRecord[]> {
+        const all: TuyaDeviceRecord[] = [];
+        const seen = new Set<string>();
+        const add = (devices: TuyaDeviceRecord[] | undefined): void => {
+            for (const device of devices || []) {
+                if (device?.devId && !seen.has(device.devId)) {
+                    seen.add(device.devId);
+                    all.push(device);
+                }
+            }
+        };
+        const groups = await this.request({ action: 'tuya.m.location.list' }) as Array<{ groupId: string }>;
+        for (const group of groups || []) {
+            add(await this.request({ action: 'tuya.m.my.group.device.list', gid: group.groupId }) as TuyaDeviceRecord[]);
+        }
+        add(await this.request({ action: 'tuya.m.my.shared.device.list' }) as TuyaDeviceRecord[]);
+        return all;
     }
 
     async sendCommand(deviceId: string, dps: Record<string, string | number | boolean>): Promise<void> {

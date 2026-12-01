@@ -4,6 +4,8 @@
  * a control backend per device:
  *   - local Tuya LAN  (deviceId + localKey)       -> TuyaLocalBackend
  *   - eufy/Tuya cloud (eufy email + password)      -> EufyCloudBackend
+ *     (which also drives the robot over the LAN when it can; the robot's
+ *     device ID and local key are looked up from the account)
  *
  * The robot vacuums are Matter accessories, not HAP accessories, so there are
  * no cached `PlatformAccessory` objects to restore; `configureAccessory` only
@@ -16,7 +18,10 @@ import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformCo
 
 import type { VacuumBackend } from './backends/backend';
 import { TuyaLocalBackend } from './backends/tuya-local-backend';
-import { EufyCloudBackend } from './backends/eufy-cloud-backend';
+import { EufyCloudBackend, sessionFilePath } from './backends/eufy-cloud-backend';
+import { NOVEL_DPS } from './eufy/constants';
+import { EufyCloudSession } from './eufy/eufy-login';
+import type { TuyaDeviceRecord } from './eufy/tuya-cloud';
 import { registerEufyMatterVacuum } from './matter-vacuum';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 
@@ -41,8 +46,18 @@ const DEFAULT_ROOMS: RoomDef[] = [
     { id: 3, name: 'Room 3' },
 ];
 
+/** A "novel"-protocol robot reports its state on the protobuf work-status / mode-control DPs. */
+function isNovelRobot(device: TuyaDeviceRecord): boolean {
+    const dps = device.dps ?? {};
+    return NOVEL_DPS.WORK_STATUS in dps || NOVEL_DPS.PLAY_PAUSE in dps;
+}
+
 export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
     private readonly staleAccessories: PlatformAccessory[] = [];
+    /** One cloud session per eufy account, shared by all of that account's robots. */
+    private readonly sessions = new Map<string, EufyCloudSession>();
+    /** Device IDs already taken by a configured robot (so discovery never hands one out twice). */
+    private readonly claimedDeviceIds = new Set<string>();
 
     constructor(
         private readonly log: Logging,
@@ -75,7 +90,7 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
             return;
         }
 
-        const devices = this.buildDevices();
+        const devices = await this.buildDevices();
         if (devices.length === 0) {
             this.log.warn('No devices configured. Add at least one RoboVac to the plugin config.');
             return;
@@ -91,20 +106,75 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
         }
     }
 
+    private sessionFor(email: string, password: string): EufyCloudSession {
+        const key = `${email}\n${password}`;
+        let session = this.sessions.get(key);
+        if (!session) {
+            session = new EufyCloudSession(email, password, this.log, sessionFilePath(this.api.user.storagePath(), email));
+            this.sessions.set(key, session);
+        }
+        return session;
+    }
+
+    /**
+     * Find the robot for a cloud device configured without a `deviceId`: the
+     * account's only novel-protocol robot, or - when there are several - the
+     * one whose eufy app name matches the configured name. Returns undefined
+     * (after explaining why in the log) when it cannot be decided.
+     */
+    private async discoverDeviceId(session: EufyCloudSession, name: string): Promise<string | undefined> {
+        let robots: TuyaDeviceRecord[];
+        try {
+            robots = (await session.call((tuya) => tuya.listDevices())).filter(isNovelRobot);
+        } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.log.warn(`Skipping "${name}": could not look up the robot in the eufy account (${message}). It will be retried on the next restart; setting deviceId avoids the lookup.`);
+            return undefined;
+        }
+        const free = robots.filter((r) => !this.claimedDeviceIds.has(r.devId));
+        if (free.length === 1) {
+            this.log.info(`[${name}] Found robot "${free[0].name ?? 'unnamed'}" in the eufy account (device ID ${free[0].devId}).`);
+            return free[0].devId;
+        }
+        if (free.length === 0) {
+            this.log.warn(`Skipping "${name}": no ${robots.length > 0 ? 'unassigned ' : ''}robot found in the eufy account.`);
+            return undefined;
+        }
+        const wanted = name.trim().toLowerCase();
+        const byName = free.filter((r) => (r.name ?? '').trim().toLowerCase() === wanted);
+        if (byName.length === 1) {
+            this.log.info(`[${name}] Matched robot "${byName[0].name}" in the eufy account by name (device ID ${byName[0].devId}).`);
+            return byName[0].devId;
+        }
+        this.log.warn(
+            `Skipping "${name}": the eufy account has ${free.length} robots, so set deviceId to pick one: `
+            + free.map((r) => `"${r.name ?? 'unnamed'}" = ${r.devId}`).join(', '),
+        );
+        return undefined;
+    }
+
     /** Validate config and construct the appropriate backend for each device. */
-    private buildDevices(): DeviceEntry[] {
+    private async buildDevices(): Promise<DeviceEntry[]> {
         const raw = Array.isArray(this.config.devices) ? this.config.devices : [];
         const devices: DeviceEntry[] = [];
 
+        // Explicit device IDs are claimed first so discovery only ever offers the rest.
         for (const entry of raw as Array<Record<string, unknown>>) {
+            if (typeof entry.deviceId === 'string' && entry.deviceId.trim() !== '') {
+                this.claimedDeviceIds.add(entry.deviceId.trim());
+            }
+        }
+
+        for (const [index, entry] of (raw as Array<Record<string, unknown>>).entries()) {
             const name = typeof entry.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : 'Eufy RoboVac';
-            const deviceId = typeof entry.deviceId === 'string' ? entry.deviceId.trim() : '';
+            let deviceId = typeof entry.deviceId === 'string' ? entry.deviceId.trim() : '';
             const localKey = typeof entry.localKey === 'string' ? entry.localKey.trim() : '';
             const deviceIp = typeof entry.deviceIp === 'string' && entry.deviceIp.trim() !== '' ? entry.deviceIp.trim() : undefined;
             const protocolVersion = typeof entry.protocolVersion === 'string' && entry.protocolVersion.trim() !== '' ? entry.protocolVersion.trim() : undefined;
             const email = typeof entry.email === 'string' ? entry.email.trim() : '';
             const password = typeof entry.password === 'string' ? entry.password : '';
             const mop = entry.mop === true;
+            const localControl = entry.localControl !== false;
             // A missing `rooms` key means this cloud device has never been
             // configured for Service Area, so seed a few editable defaults.
             // A present key (even an empty array) is the user's choice and is
@@ -123,20 +193,32 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
                 requestedBackend === 'cloud' || (requestedBackend === 'auto' && !localKey && !!email && !!password);
 
             if (useCloud) {
-                if (!email || !password || !deviceId) {
-                    this.log.warn(`Skipping "${name}": cloud backend needs email, password and deviceId.`);
+                if (!email || !password) {
+                    this.log.warn(`Skipping "${name}": cloud backend needs your eufy email and password.`);
                     continue;
+                }
+                const session = this.sessionFor(email, password);
+                if (!deviceId) {
+                    const found = await this.discoverDeviceId(session, name);
+                    if (!found) {
+                        continue;
+                    }
+                    deviceId = found;
+                    this.claimedDeviceIds.add(deviceId);
                 }
                 // Fresh install: seed editable default rooms and write them back
                 // to config.json so they appear in the UI for renaming.
                 if (!roomsConfigured) {
                     rooms = DEFAULT_ROOMS.map((r) => ({ ...r }));
-                    this.seedDefaultRooms(deviceId, name, rooms);
+                    this.seedDefaultRooms(index, name, rooms);
                 }
                 devices.push({
                     name,
                     serial: deviceId,
-                    backend: new EufyCloudBackend({ name, email, password, deviceId, mop, rooms, mapId, storagePath: this.api.user.storagePath() }, this.log),
+                    backend: new EufyCloudBackend(
+                        { name, email, password, deviceId, mop, rooms, mapId, session, localControl, deviceIp, protocolVersion, storagePath: this.api.user.storagePath() },
+                        this.log,
+                    ),
                 });
                 continue;
             }
@@ -156,13 +238,13 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
     }
 
     /**
-     * Persist seeded default rooms into config.json for a device that has no
+     * Persist seeded default rooms into config.json for the device at `index` that has no
      * `rooms` key yet. Re-reads the file so a concurrent edit is respected, and
      * only ever writes when `rooms` is still absent — so a user who has since
      * set or cleared the list is never overwritten. Best-effort: a failure just
      * means the defaults live in memory for this run and are retried next time.
      */
-    private seedDefaultRooms(deviceId: string, name: string, rooms: RoomDef[]): void {
+    private seedDefaultRooms(index: number, name: string, rooms: RoomDef[]): void {
         try {
             const configPath = this.api.user.configPath();
             const cfg = JSON.parse(readFileSync(configPath, 'utf8')) as {
@@ -174,10 +256,14 @@ export class EufyRobovacMatterPlatform implements DynamicPlatformPlugin {
             if (!blockDevices) {
                 return;
             }
-            const dev = blockDevices.find((d) => d && String(d.deviceId ?? '').trim() === deviceId);
+            // The entry is located by position (its deviceId may have been looked
+            // up rather than configured); the name check guards against the file
+            // having been edited since this run's config was loaded.
+            const dev = blockDevices[index];
+            const sameEntry = dev && (typeof dev.name !== 'string' || dev.name.trim() === '' || dev.name.trim() === name);
             // Only seed when the key is genuinely absent — never clobber a user's
             // set or deliberately-emptied list.
-            if (!dev || dev.rooms !== undefined) {
+            if (!dev || !sameEntry || dev.rooms !== undefined) {
                 return;
             }
             dev.rooms = rooms;

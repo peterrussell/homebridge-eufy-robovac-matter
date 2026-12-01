@@ -3,15 +3,24 @@
  * via the eufy/Tuya cloud. Logs in with eufy account credentials, polls the
  * device's protobuf-encoded DPS for state, and sends protobuf ModeCtrlRequest
  * commands. Self-contained port of the relevant eufy-clean logic.
+ *
+ * Local first: unless disabled, the backend also keeps a LAN link to the robot
+ * (`NovelLocalLink`). These robots speak the Tuya LAN protocol with the very
+ * same protobuf DPS, and push every change over it, so while the link is up
+ * commands go over the LAN and state updates arrive instantly; the cloud is
+ * then only a slow resync and the fallback for when the link is down. The
+ * robot's local key comes from its cloud device record, so nothing extra has
+ * to be configured.
  */
 
 import crypto from 'crypto';
 import path from 'path';
 
 import type { Logger } from '../robovac-api';
-import { CLOUD_POLL_INTERVAL_MS } from '../settings';
+import { CLOUD_POLL_INTERVAL_MS, CLOUD_POST_COMMAND_REFRESH_MS, CLOUD_RESYNC_INTERVAL_MS } from '../settings';
 import { CONTROL_METHOD, NOVEL_CLEAN_SPEEDS, NOVEL_DPS, friendlyError } from '../eufy/constants';
 import { EufyCloudSession } from '../eufy/eufy-login';
+import { NovelLocalLink, type DpsMap, type DpsWrite } from '../eufy/novel-local';
 import { CLEAN_TYPE, MOP_LEVEL_HIGH, decodeCleanType, decodeErrorCode, decodeWorkStatus, encodeCleanParam, encodeModeCtrl, encodeRoomClean } from '../eufy/protos';
 import { CLEAN_MODE_TAG_MOP, CLEAN_MODE_TAG_VACUUM, type CleanModeOption, type ServiceAreaDef, type VacuumBackend, type VacuumState } from './backend';
 
@@ -28,6 +37,21 @@ export interface EufyCloudConfig {
     mapId?: number;
     /** Directory for persisting the Tuya session across restarts (Homebridge storage path). */
     storagePath?: string;
+    /** A logged-in (or lazily logging-in) session to share between robots on the same account. */
+    session?: EufyCloudSession;
+    /** Also control the robot over the LAN when it is reachable (default true). */
+    localControl?: boolean;
+    /** Robot's LAN IP for the local link; found by Tuya UDP discovery when omitted. */
+    deviceIp?: string;
+    /** Tuya LAN protocol version for the local link (default 3.3). */
+    protocolVersion?: string;
+}
+
+/** Build the per-account session-cache path used by every backend of that account. */
+export function sessionFilePath(storagePath: string | undefined, email: string): string | undefined {
+    return storagePath
+        ? path.join(storagePath, `eufy-robovac-matter-session-${crypto.createHash('md5').update(email).digest('hex')}.json`)
+        : undefined;
 }
 
 function buildServiceArea(config: EufyCloudConfig): ServiceAreaDef | null {
@@ -66,7 +90,7 @@ function suctionIndex(val: unknown): number | null {
 }
 
 export class EufyCloudBackend implements VacuumBackend {
-    readonly kind = 'cloud (eufy)';
+    readonly kind: string;
     readonly cleanModes: CleanModeOption[];
 
     private readonly session: EufyCloudSession;
@@ -74,37 +98,81 @@ export class EufyCloudBackend implements VacuumBackend {
     private selectedRoomIds: number[] = [];
     private readonly listeners: Array<(state: VacuumState) => void> = [];
     private pollTimer?: NodeJS.Timeout;
+    private postCommandTimer?: NodeJS.Timeout;
+
+    /** Latest known value of every DP, merged from cloud reads and LAN pushes. */
+    private dps: DpsMap = {};
+    /** DPs the robot has reported over the LAN since the link last came up. */
+    private readonly localSeen = new Set<string>();
+    private readonly local?: NovelLocalLink;
+    private localKey?: string;
+    private lastCloudReadAt = 0;
 
     constructor(private readonly config: EufyCloudConfig, private readonly log: Logger) {
         // Cache the session per account (shared by same-account robots) to minimise logins.
-        const sessionFile = config.storagePath
-            ? path.join(config.storagePath, `eufy-robovac-matter-session-${crypto.createHash('md5').update(config.email).digest('hex')}.json`)
-            : undefined;
-        this.session = new EufyCloudSession(config.email, config.password, log, sessionFile);
+        this.session = config.session
+            ?? new EufyCloudSession(config.email, config.password, log, sessionFilePath(config.storagePath, config.email));
         this.cleanModes = config.mop ? MOP_MODES : SUCTION_MODES;
         this.serviceArea = buildServiceArea(config);
+        if (config.localControl !== false) {
+            this.local = new NovelLocalLink(
+                {
+                    name: config.name,
+                    deviceId: config.deviceId,
+                    ip: config.deviceIp,
+                    protocolVersion: config.protocolVersion,
+                    getLocalKey: (refresh) => this.getLocalKey(refresh),
+                    onDps: (dps) => this.onLocalDps(dps),
+                    onConnectionChange: (connected) => this.onLocalConnectionChange(connected),
+                },
+                log,
+            );
+        }
+        this.kind = this.local ? 'cloud (eufy) + local (LAN)' : 'cloud (eufy)';
     }
 
-    /**
-     * Run a Tuya cloud call, logging in if needed. On a stale-session failure it
-     * re-authenticates once and retries — but never on the daily login-limit
-     * error, which re-logging in would only make worse.
-     */
-    private async callTuya<T>(fn: (tuya: ReturnType<EufyCloudSession['getTuya']>) => Promise<T>): Promise<T> {
-        if (!this.session.loggedIn) {
-            await this.session.login();
+    /** Read the robot's record from the cloud and fold it into the DP cache. */
+    private async readCloud(): Promise<void> {
+        const device = await this.session.call((tuya) => tuya.getDevice(this.config.deviceId));
+        if (!device) {
+            throw new Error(`device ${this.config.deviceId} not found in the eufy cloud account`);
         }
-        try {
-            return await fn(this.session.getTuya());
-        } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (/USER_SESSION_LIMIT|too many|FREQUENCY/i.test(message)) {
-                throw error; // rate limited — do not try to log in again
+        this.lastCloudReadAt = Date.now();
+        if (typeof device.localKey === 'string' && device.localKey) {
+            this.localKey = device.localKey;
+        }
+        // While the LAN link is up, what the robot told us directly wins: the
+        // cloud copy of a DP can lag (or be stale for good when the robot has
+        // lost its cloud link), so it only fills in DPs not yet seen locally.
+        const lanUp = !!this.local?.connected;
+        for (const [key, value] of Object.entries(device.dps ?? {})) {
+            if (!lanUp || !this.localSeen.has(key)) {
+                this.dps[key] = value;
             }
-            this.log.debug(`[${this.config.name}] cloud call failed, re-authenticating once: ${message}`);
-            this.session.invalidate();
-            await this.session.login();
-            return await fn(this.session.getTuya());
+        }
+    }
+
+    private async getLocalKey(refresh: boolean): Promise<string | undefined> {
+        if (refresh || !this.localKey) {
+            await this.readCloud();
+        }
+        return this.localKey;
+    }
+
+    private onLocalDps(dps: DpsMap): void {
+        for (const [key, value] of Object.entries(dps)) {
+            this.dps[key] = value;
+            this.localSeen.add(key);
+        }
+        this.emit(this.toState(this.dps));
+    }
+
+    private onLocalConnectionChange(connected: boolean): void {
+        // Whatever was pushed on an earlier connection may have changed while
+        // the link was down, so start over and let the cloud fill the gaps.
+        this.localSeen.clear();
+        if (!connected) {
+            this.refresh().catch((error) => this.log.debug(`[${this.config.name}] cloud status after losing the local link failed:`, error));
         }
     }
 
@@ -121,9 +189,20 @@ export class EufyCloudBackend implements VacuumBackend {
     }
 
     async start(): Promise<void> {
-        await this.session.login();
-        this.refresh().catch((error) => this.log.debug(`[${this.config.name}] initial cloud status failed:`, error));
+        // Seed the state (and the local key) from the cloud if we can, then bring up
+        // the LAN link regardless. refresh() logs in on its own and is non-fatal here:
+        // a cloud login that fails at startup (or is in its back-off window) must not
+        // stop the LAN link from coming up — that link is the fallback for exactly the
+        // case where the cloud is unreachable.
+        await this.refresh().catch((error) => this.log.debug(`[${this.config.name}] initial cloud status failed:`, error));
+        this.local?.start();
         this.pollTimer = setInterval(() => {
+            // With the LAN link up the robot pushes every change, so the cloud
+            // is only re-read now and then as a safety net.
+            const interval = this.local?.connected ? CLOUD_RESYNC_INTERVAL_MS : CLOUD_POLL_INTERVAL_MS;
+            if (Date.now() - this.lastCloudReadAt < interval - 1_000) {
+                return;
+            }
             this.refresh().catch((error) => this.log.debug(`[${this.config.name}] cloud status poll failed:`, error));
         }, CLOUD_POLL_INTERVAL_MS);
         this.pollTimer.unref();
@@ -133,6 +212,10 @@ export class EufyCloudBackend implements VacuumBackend {
         if (this.pollTimer) {
             clearInterval(this.pollTimer);
         }
+        if (this.postCommandTimer) {
+            clearTimeout(this.postCommandTimer);
+        }
+        await this.local?.stop();
     }
 
     onState(listener: (state: VacuumState) => void): void {
@@ -146,11 +229,16 @@ export class EufyCloudBackend implements VacuumBackend {
     }
 
     async refresh(): Promise<VacuumState> {
-        const dps = await this.callTuya((tuya) => tuya.getDeviceDps(this.config.deviceId));
-        if (!dps) {
-            throw new Error(`device ${this.config.deviceId} not found in the eufy cloud account`);
+        try {
+            await this.readCloud();
+        } catch (error) {
+            // The LAN link keeps the state current by itself; without it there is nothing to report.
+            if (!this.local?.connected) {
+                throw error;
+            }
+            this.log.debug(`[${this.config.name}] cloud status failed (local link is up, carrying on):`, error);
         }
-        const state = this.toState(dps);
+        const state = this.toState(this.dps);
         this.emit(state);
         return state;
     }
@@ -257,8 +345,26 @@ export class EufyCloudBackend implements VacuumBackend {
         }
     }
 
-    private async send(dps: Record<string, string | number | boolean>): Promise<void> {
-        await this.callTuya((tuya) => tuya.sendCommand(this.config.deviceId, dps));
+    private async send(dps: DpsWrite): Promise<void> {
+        if (this.local?.connected) {
+            try {
+                await this.local.set(dps);
+                return; // the robot pushes the resulting state change over the LAN
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                this.log.debug(`[${this.config.name}] local command failed (${message}); sending it via the cloud instead`);
+            }
+        }
+        await this.session.call((tuya) => tuya.sendCommand(this.config.deviceId, dps));
+        // The cloud does not push; look again shortly rather than at the next poll.
+        if (this.postCommandTimer) {
+            clearTimeout(this.postCommandTimer);
+        }
+        this.postCommandTimer = setTimeout(() => {
+            this.postCommandTimer = undefined;
+            this.refresh().catch((error) => this.log.debug(`[${this.config.name}] cloud status after command failed:`, error));
+        }, CLOUD_POST_COMMAND_REFRESH_MS);
+        this.postCommandTimer.unref();
     }
 
     async startCleaning(): Promise<void> {

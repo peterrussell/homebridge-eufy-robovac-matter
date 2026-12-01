@@ -18,11 +18,34 @@ the robot** and **per‑room (Service Area)** cleaning.
 
 | Backend | Use for | Needs |
 | ------- | ------- | ----- |
-| **Cloud** (recommended for current models) | Newer "novel"‑protocol robots such as the **Eufy Clean L60**, which don't speak the legacy local protocol | Your eufy email + password, and the device ID (internet required) |
+| **Cloud** (recommended for current models) | Newer "novel"‑protocol robots such as the **Eufy Clean L60**, which don't speak the legacy local protocol | Your eufy email + password. The robot's device ID and local key are looked up from your account. |
 | **Local (Tuya LAN)** | Older/legacy RoboVacs (G/C‑series etc.) | `deviceId` + `localKey` (no cloud, no internet) |
 
 Most robots sold in the last few years need the **cloud** backend. If you're not
 sure, start with cloud. The backend is chosen per device in the config.
+
+### Cloud backend: local first
+
+Novel robots still listen on the Tuya LAN protocol; they just use different
+(protobuf) data points than the legacy models. So the cloud backend logs in with
+your eufy account and then **also connects to the robot directly over your
+network**:
+
+- **Commands go over the LAN** and the robot **pushes every state change** back
+  over it, so your Matter app updates within a fraction of a second instead of
+  at the next cloud poll (once a minute).
+- **The cloud is the fallback.** If the LAN link is down (robot on another
+  network, connection refused, ...) commands and status go through the cloud as
+  before, and the link is retried in the background. While the link is up the
+  cloud is only re-read every few minutes.
+- **Nothing extra to configure.** The local key comes from the robot's cloud
+  record (and is re-fetched if the robot stops accepting it, which happens when
+  the robot is reset or re-added in the eufy app), and the robot is found on
+  your network by Tuya's UDP discovery. Set `deviceIp` only if discovery fails.
+
+The account login is still needed (for the key and as the fallback), so this is
+not a no-cloud mode. Verified on an **L60 SES (T2277)**, Tuya protocol 3.3. Set
+`"localControl": false` to use the cloud only.
 
 ## Requirements
 
@@ -70,11 +93,13 @@ To run an unreleased version from source instead, see
 
 ### Cloud backend
 
-You need your **eufy account email + password** and the robot's **device ID**.
-The easiest way to get the device ID is the
-[eufy-clean-local-key-grabber](https://github.com/Rjevski/eufy-clean-local-key-grabber),
-which lists your devices and their IDs (it also prints the local key, which the
-cloud backend doesn't need).
+You only need your **eufy account email + password**. The plugin lists the
+robots in your account and uses the one it finds, so `deviceId` can be left out.
+
+If the account has **several** robots, the plugin picks the one whose name in
+the eufy app equals the configured `name`; otherwise it skips the entry and
+prints each robot's name and device ID in the Homebridge log, so you can copy
+the right one into `deviceId`.
 
 ### Local backend
 
@@ -98,7 +123,6 @@ the **cloud** or the **local** backend.
     {
       "name": "L60",
       "backend": "cloud",
-      "deviceId": "xxxxxxxxxxxxxxxxxxxx",
       "email": "you@example.com",
       "password": "your-eufy-password",
       "mop": true
@@ -130,15 +154,16 @@ the **cloud** or the **local** backend.
 | ---------- | ------- | -------- | ------------------------------------------------------- |
 | `name`     | both    | yes      | Name shown for the robot in your Matter/Home app.       |
 | `backend`  | both    | no       | `auto` (default), `local`, or `cloud`. `auto` picks local when a `localKey` is set, otherwise cloud. |
-| `deviceId` | both    | yes      | Tuya/eufy device ID.                                    |
+| `deviceId` | both    | local: yes, cloud: no | Tuya/eufy device ID. Cloud: looked up from the account when omitted; needed only to choose between several robots. |
 | `email`    | cloud   | yes\*    | Eufy account email (\*required for cloud).              |
 | `password` | cloud   | yes\*    | Eufy account password (\*required for cloud).           |
+| `localControl` | cloud | no     | `true` (default): also control the robot over the LAN, see [local first](#cloud-backend-local-first). `false`: cloud only. |
 | `mop`      | cloud   | no       | `true` for Hybrid models — exposes Vacuum/Mop/Vacuum & Mop clean modes. |
 | `rooms`    | cloud   | no       | List of `{ "id": <room id>, "name": "..." }` for Apple Home room selection (Service Area). See [Rooms](#rooms-service-area). |
 | `mapId`    | cloud   | no       | Map the rooms belong to (usually leave blank).          |
 | `localKey` | local   | yes\*    | Tuya local key (\*required for local).                  |
-| `deviceIp` | local   | no       | Static IP of the robot (improves local performance).    |
-| `protocolVersion` | local | no | Tuya LAN protocol version (`3.3` default, or `3.4` / `3.5` / `3.1`). |
+| `deviceIp` | both    | no       | Static IP of the robot. Without it the robot is found by UDP discovery. |
+| `protocolVersion` | both | no | Tuya LAN protocol version (`3.3` default, or `3.4` / `3.5` / `3.1`). |
 
 ### Rooms (Service Area)
 
@@ -206,6 +231,20 @@ appears independently.
 caps daily logins. The plugin persists its session between restarts to avoid
 this; if you hit it, wait and it clears — a healthy start logs
 `Resumed saved Tuya cloud session (no login needed)`.
+
+**Cloud: every command fails with `DEVICE_OFFLINE` and the status is stale.**
+The robot has lost its link to the eufy cloud (the eufy app then still works on
+your home Wi‑Fi, but shows the robot offline on mobile data). Power-cycle the
+robot, or reset it and add it again in the eufy app. The plugin does not log in
+again on this error: a new login cannot fix it and only uses up the daily
+allowance. With the LAN link up, control keeps working regardless.
+
+**Cloud: `local (LAN) link unavailable` in the log.** The plugin could not reach
+the robot on your network and is using the cloud instead; it keeps retrying.
+Check that Homebridge is on the same network as the robot (in Docker: host
+networking, so UDP discovery works), set `deviceIp` if discovery fails, and make
+sure no other local Tuya integration is using up the robot's few LAN
+connections.
 
 **Local: connects but every command times out.** If the log shows
 `Connected to device!` then `Timeout waiting for status response`, the TCP

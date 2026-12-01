@@ -194,7 +194,8 @@ class TuyaCloud {
         const padded = Buffer.concat([Buffer.alloc(Math.max(0, n.length - data.length)), data]);
         return crypto_1.default.publicEncrypt({ key: keyObj, padding: crypto_1.default.constants.RSA_NO_PADDING }, padded).toString('hex');
     }
-    async findDevice(deviceId) {
+    /** Return one device record (owned groups first, then shared), or undefined if not found. */
+    async getDevice(deviceId) {
         const groups = await this.request({ action: 'tuya.m.location.list' });
         for (const group of groups) {
             const devices = await this.request({ action: 'tuya.m.my.group.device.list', gid: group.groupId });
@@ -207,10 +208,24 @@ class TuyaCloud {
         const shared = await this.request({ action: 'tuya.m.my.shared.device.list' });
         return (shared || []).find((d) => d.devId === deviceId);
     }
-    /** Return the device's current dps map, or undefined if not found. */
-    async getDeviceDps(deviceId) {
-        const device = await this.findDevice(deviceId);
-        return device?.dps;
+    /** Return every device on the account: all owned groups, then shared devices. */
+    async listDevices() {
+        const all = [];
+        const seen = new Set();
+        const add = (devices) => {
+            for (const device of devices || []) {
+                if (device?.devId && !seen.has(device.devId)) {
+                    seen.add(device.devId);
+                    all.push(device);
+                }
+            }
+        };
+        const groups = await this.request({ action: 'tuya.m.location.list' });
+        for (const group of groups || []) {
+            add(await this.request({ action: 'tuya.m.my.group.device.list', gid: group.groupId }));
+        }
+        add(await this.request({ action: 'tuya.m.my.shared.device.list' }));
+        return all;
     }
     async sendCommand(deviceId, dps) {
         await this.request({
