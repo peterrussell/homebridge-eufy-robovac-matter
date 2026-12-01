@@ -23,7 +23,8 @@
     "homebridge": ">=2.0.0"
   },
   "scripts": {
-    "build": "rimraf ./dist && tsc"
+    "build": "rimraf ./dist && tsc",
+    "test": "npm run build && node --test test/*.test.js"
   },
   "keywords": [
     "homebridge-plugin",

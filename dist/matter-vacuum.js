@@ -7,96 +7,20 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerEufyMatterVacuum = registerEufyMatterVacuum;
+const matter_mapping_1 = require("./matter-mapping");
 const settings_1 = require("./settings");
-// --- Matter RVC Run Mode -----------------------------------------------------
-const RUN_MODE_IDLE = 0;
-const RUN_MODE_CLEANING = 1;
+// --- Matter RVC Run Mode tags --------------------------------------------------
 const MODE_TAG_IDLE = 0x4000;
 const MODE_TAG_CLEANING = 0x4001;
-// --- Matter RVC Operational State -------------------------------------------
-const OP_STATE_STOPPED = 0;
-const OP_STATE_RUNNING = 1;
-const OP_STATE_PAUSED = 2;
-const OP_STATE_ERROR = 3;
-const OP_STATE_SEEKING_CHARGER = 64;
-const OP_STATE_CHARGING = 65;
-const OP_STATE_DOCKED = 66;
-// --- Matter PowerSource BatChargeState --------------------------------------
-const BAT_CHARGE_IS_CHARGING = 1;
-const BAT_CHARGE_IS_AT_FULL = 2;
-const BAT_CHARGE_IS_NOT_CHARGING = 3;
-// Matter RVC OperationalState ErrorStateEnum values we emit. Only standard ids
-// are allowed here: ids 128-191 are manufacturer-specific and matter.js rejects
-// them, and ErrorStateLabel/Details may ONLY be set alongside an id in that
-// 128-191 range - so for standard ids we must NOT attach a label.
-const MATTER_ERR_UNABLE_TO_COMPLETE = 2; // generic fallback (base OperationalState enum)
-const MATTER_ERR_FAILED_TO_FIND_DOCK = 64;
-const MATTER_ERR_STUCK = 65;
-const MATTER_ERR_DUST_BIN_MISSING = 66;
-const MATTER_ERR_DUST_BIN_FULL = 67;
-const MATTER_ERR_WATER_TANK_EMPTY = 68;
-const MATTER_ERR_WATER_TANK_MISSING = 69;
-const MATTER_ERR_MOP_PAD_MISSING = 71;
-// Map eufy novel error codes (see EUFY_ERROR_CODES) to the closest standard
-// Matter RVC error state. Anything not listed falls back to a generic error.
-const EUFY_TO_MATTER_ERROR = {
-    1: MATTER_ERR_STUCK, // crash buffer stuck
-    2: MATTER_ERR_STUCK, // wheel stuck
-    3: MATTER_ERR_STUCK, // side brush stuck
-    4: MATTER_ERR_STUCK, // rolling brush stuck
-    5: MATTER_ERR_STUCK, // host trapped
-    6: MATTER_ERR_STUCK, // machine trapped
-    7: MATTER_ERR_STUCK, // wheel overhanging
-    13: MATTER_ERR_STUCK, // host tilted
-    14: MATTER_ERR_DUST_BIN_MISSING, // no dust box
-    18: MATTER_ERR_STUCK, // laser cover stuck
-    19: MATTER_ERR_STUCK, // laser sensor stuck
-    20: MATTER_ERR_STUCK, // laser blocked
-    21: MATTER_ERR_FAILED_TO_FIND_DOCK, // dock failed
-    40: MATTER_ERR_MOP_PAD_MISSING, // mop cloth dislodged
-    51: MATTER_ERR_STUCK, // camera blocked
-    52: MATTER_ERR_FAILED_TO_FIND_DOCK, // unable to leave station
-    70: MATTER_ERR_DUST_BIN_FULL, // clean dust collector
-    72: MATTER_ERR_WATER_TANK_EMPTY, // low water
-    74: MATTER_ERR_WATER_TANK_EMPTY, // clean water low
-    75: MATTER_ERR_WATER_TANK_MISSING, // water tank absent
-    102: MATTER_ERR_STUCK, // wheel module abnormal
-    103: MATTER_ERR_STUCK, // side brush abnormal
-    105: MATTER_ERR_STUCK, // roller brush motor abnormal
-};
-/** Pick a spec-valid Matter RVC error id for a device error (never 128-191). */
-function matterErrorId(errorCode) {
-    return (errorCode !== undefined && EUFY_TO_MATTER_ERROR[errorCode]) || MATTER_ERR_UNABLE_TO_COMPLETE;
-}
-function activityToMatter(activity) {
-    switch (activity) {
-        case 'cleaning':
-            return { operationalState: OP_STATE_RUNNING, runMode: RUN_MODE_CLEANING };
-        case 'paused':
-            return { operationalState: OP_STATE_PAUSED, runMode: RUN_MODE_CLEANING };
-        case 'returning':
-            return { operationalState: OP_STATE_SEEKING_CHARGER, runMode: RUN_MODE_IDLE };
-        case 'charging':
-            return { operationalState: OP_STATE_CHARGING, runMode: RUN_MODE_IDLE };
-        case 'docked':
-            return { operationalState: OP_STATE_DOCKED, runMode: RUN_MODE_IDLE };
-        case 'error':
-            return { operationalState: OP_STATE_ERROR, runMode: RUN_MODE_IDLE };
-        default:
-            return { operationalState: OP_STATE_STOPPED, runMode: RUN_MODE_IDLE };
-    }
-}
-function powerSourceAttributes(state) {
-    const hasLevel = state.batteryLevel >= 0;
-    const level = state.batteryLevel;
+/** The ServiceArea attributes describing a backend's rooms and maps. */
+function serviceAreaAttributes(def) {
     return {
-        batPercentRemaining: hasLevel ? level * 2 : null, // Matter encodes 0-200 (double the percent)
-        batChargeLevel: !hasLevel ? 0 : level <= 10 ? 2 : level <= 20 ? 1 : 0,
-        batChargeState: state.activity === 'docked' && hasLevel && level >= 100
-            ? BAT_CHARGE_IS_AT_FULL
-            : state.charging
-                ? BAT_CHARGE_IS_CHARGING
-                : BAT_CHARGE_IS_NOT_CHARGING,
+        supportedAreas: def.areas.map((a) => ({
+            areaId: a.areaId,
+            mapId: a.mapId,
+            areaInfo: { locationInfo: { locationName: a.name, floorNumber: null, areaType: null }, landmarkInfo: null },
+        })),
+        supportedMaps: def.maps,
     };
 }
 async function registerEufyMatterVacuum(api, log, info, backend) {
@@ -108,7 +32,7 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
     const uuid = matter.uuid.generate(`${settings_1.PLUGIN_NAME}:${info.serial}`);
     let lastLoggedError = null;
     const pushState = (state) => {
-        const { operationalState, runMode } = activityToMatter(state.activity);
+        const { runMode } = (0, matter_mapping_1.activityToMatter)(state.activity);
         // Surface the (now label-less) device error in the log, once per change.
         const currentError = state.activity === 'error' ? state.error ?? 'unknown error' : null;
         if (currentError !== lastLoggedError) {
@@ -121,13 +45,13 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
             lastLoggedError = currentError;
         }
         // Matter forbids ErrorStateLabel unless the id is manufacturer-specific
-        // (128-191), which matter.js rejects anyway - so emit a standard id only,
-        // with no label. The human-readable detail is logged by the backend.
-        const operationalError = state.activity === 'error' ? { errorStateId: matterErrorId(state.errorCode) } : { errorStateId: 0 };
+        // (128-191), which matter.js rejects anyway - so a device error is sent
+        // as a standard error id only, with no label (the human-readable detail
+        // is in the log line above). No error sends NoError, which clears it.
         const updates = [
             ['rvcRunMode', { currentMode: runMode }],
-            ['rvcOperationalState', { operationalState, operationalError }],
-            ['powerSource', powerSourceAttributes(state)],
+            ['rvcOperationalState', (0, matter_mapping_1.operationalStateAttributes)(state)],
+            ['powerSource', (0, matter_mapping_1.powerSourceAttributes)(state)],
         ];
         if (state.cleanMode != null) {
             updates.push(['rvcCleanMode', { currentMode: state.cleanMode }]);
@@ -173,10 +97,10 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
         context: { serial: info.serial },
         clusters: {
             rvcRunMode: {
-                currentMode: RUN_MODE_IDLE,
+                currentMode: matter_mapping_1.RUN_MODE_IDLE,
                 supportedModes: [
-                    { label: 'Idle', mode: RUN_MODE_IDLE, modeTags: [{ value: MODE_TAG_IDLE }] },
-                    { label: 'Cleaning', mode: RUN_MODE_CLEANING, modeTags: [{ value: MODE_TAG_CLEANING }] },
+                    { label: 'Idle', mode: matter_mapping_1.RUN_MODE_IDLE, modeTags: [{ value: MODE_TAG_IDLE }] },
+                    { label: 'Cleaning', mode: matter_mapping_1.RUN_MODE_CLEANING, modeTags: [{ value: MODE_TAG_CLEANING }] },
                 ],
             },
             rvcCleanMode: {
@@ -186,16 +110,16 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
             rvcOperationalState: {
                 phaseList: null,
                 currentPhase: null,
-                operationalState: OP_STATE_DOCKED,
-                operationalError: { errorStateId: 0 },
+                operationalState: matter_mapping_1.OP_STATE_DOCKED,
+                operationalError: { errorStateId: matter_mapping_1.MATTER_ERR_NONE },
                 operationalStateList: [
-                    { operationalStateId: OP_STATE_STOPPED },
-                    { operationalStateId: OP_STATE_RUNNING },
-                    { operationalStateId: OP_STATE_PAUSED },
-                    { operationalStateId: OP_STATE_ERROR },
-                    { operationalStateId: OP_STATE_SEEKING_CHARGER },
-                    { operationalStateId: OP_STATE_CHARGING },
-                    { operationalStateId: OP_STATE_DOCKED },
+                    { operationalStateId: matter_mapping_1.OP_STATE_STOPPED },
+                    { operationalStateId: matter_mapping_1.OP_STATE_RUNNING },
+                    { operationalStateId: matter_mapping_1.OP_STATE_PAUSED },
+                    { operationalStateId: matter_mapping_1.OP_STATE_ERROR },
+                    { operationalStateId: matter_mapping_1.OP_STATE_SEEKING_CHARGER },
+                    { operationalStateId: matter_mapping_1.OP_STATE_CHARGING },
+                    { operationalStateId: matter_mapping_1.OP_STATE_DOCKED },
                 ],
             },
             powerSource: {
@@ -205,23 +129,23 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
                 batPresent: true,
                 batQuantity: 1,
                 batPercentRemaining: null,
-                batChargeLevel: 0,
-                batChargeState: BAT_CHARGE_IS_NOT_CHARGING,
+                batChargeLevel: matter_mapping_1.BAT_LEVEL_OK,
+                batChargeState: matter_mapping_1.BAT_CHARGE_IS_NOT_CHARGING,
             },
         },
         handlers: {
             rvcRunMode: {
                 changeToMode: async (args) => {
-                    if (args.newMode === RUN_MODE_CLEANING) {
+                    if (args.newMode === matter_mapping_1.RUN_MODE_CLEANING) {
                         await execute('run:clean', 'Start cleaning', () => backend.startCleaning());
-                        await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: RUN_MODE_CLEANING });
-                        await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: OP_STATE_RUNNING });
+                        await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: matter_mapping_1.RUN_MODE_CLEANING });
+                        await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: matter_mapping_1.OP_STATE_RUNNING });
                         return;
                     }
-                    if (args.newMode === RUN_MODE_IDLE) {
+                    if (args.newMode === matter_mapping_1.RUN_MODE_IDLE) {
                         await execute('gohome', 'Return to dock', () => backend.goHome());
-                        await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: RUN_MODE_IDLE });
-                        await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: OP_STATE_SEEKING_CHARGER });
+                        await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: matter_mapping_1.RUN_MODE_IDLE });
+                        await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: matter_mapping_1.OP_STATE_SEEKING_CHARGER });
                         return;
                     }
                     throw new matter.status.ConstraintError(`Unsupported run mode: ${args.newMode}`);
@@ -249,29 +173,24 @@ async function registerEufyMatterVacuum(api, log, info, backend) {
             rvcOperationalState: {
                 pause: async () => {
                     await execute('pause', 'Pause cleaning', () => backend.pause());
-                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: OP_STATE_PAUSED });
+                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: matter_mapping_1.OP_STATE_PAUSED });
                 },
                 resume: async () => {
                     await execute('resume', 'Resume cleaning', () => backend.resume());
-                    await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: RUN_MODE_CLEANING });
-                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: OP_STATE_RUNNING });
+                    await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: matter_mapping_1.RUN_MODE_CLEANING });
+                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: matter_mapping_1.OP_STATE_RUNNING });
                 },
                 goHome: async () => {
                     await execute('gohome', 'Return to dock', () => backend.goHome());
-                    await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: RUN_MODE_IDLE });
-                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: OP_STATE_SEEKING_CHARGER });
+                    await matter.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: matter_mapping_1.RUN_MODE_IDLE });
+                    await matter.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState: matter_mapping_1.OP_STATE_SEEKING_CHARGER });
                 },
             },
         },
     };
     if (serviceArea) {
         accessory.clusters.serviceArea = {
-            supportedAreas: serviceArea.areas.map((a) => ({
-                areaId: a.areaId,
-                mapId: a.mapId,
-                areaInfo: { locationInfo: { locationName: a.name, floorNumber: null, areaType: null }, landmarkInfo: null },
-            })),
-            supportedMaps: serviceArea.maps,
+            ...serviceAreaAttributes(serviceArea),
             selectedAreas: [],
             currentArea: null,
         };
